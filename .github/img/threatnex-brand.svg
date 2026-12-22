@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="220" viewBox="0 0 960 220">
+<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#36D7FF"/><stop offset="1" stop-color="#4267FF"/></linearGradient></defs>
+<rect width="960" height="220" rx="22" fill="#0B1428"/>
+<g transform="translate(48 22)">
+<path d="M84 4 151 29v48c0 48-29 80-67 99C46 157 17 125 17 77V29Z" fill="none" stroke="url(#g)" stroke-width="12" stroke-linejoin="round"/>
+<path d="M49 92 75 118 122 65" fill="none" stroke="url(#g)" stroke-width="13" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<text x="250" y="135" font-family="Arial,sans-serif" font-size="90" font-weight="800" letter-spacing="1" fill="#F4F7FF">THREATNEX</text>
+<text x="255" y="177" font-family="Arial,sans-serif" font-size="22" font-weight="600" letter-spacing="6" fill="#7EA7FF">CYBER THREAT INTELLIGENCE</text>
+</svg>

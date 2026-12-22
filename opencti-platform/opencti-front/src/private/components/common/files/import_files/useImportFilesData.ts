@@ -1,0 +1,15 @@
+import { usePreloadedQuery } from 'react-relay';
+import type { PreloadedQuery } from 'react-relay';
+import { importFilesQuery } from './ImportFilesContext';
+import type { ImportFilesContextQuery } from './__generated__/ImportFilesContextQuery.graphql';
+
+/**
+ * Thin wrapper around usePreloadedQuery for the ImportFilesContext query.
+ *
+ * Extracted into its own hook so tests can mock it without mocking 'react-relay'.
+ */
+const useImportFilesData = (queryRef: PreloadedQuery<ImportFilesContextQuery>) => {
+  return usePreloadedQuery<ImportFilesContextQuery>(importFilesQuery, queryRef);
+};
+
+export default useImportFilesData;

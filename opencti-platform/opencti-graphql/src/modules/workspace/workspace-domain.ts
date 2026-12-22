@@ -1,0 +1,394 @@
+import * as R from 'ramda';
+import { createEntity, deleteElementById, fullEntitiesOrRelationsConnection, pageEntitiesOrRelationsConnection } from '../../database/middleware';
+import { fullEntitiesList, pageEntitiesConnection, storeLoadById } from '../../database/middleware-loader';
+import { BUS_TOPICS } from '../../config/conf';
+import { delEditContext, notify, setEditContext } from '../../database/redis';
+import { type BasicStoreEntityWorkspace, ENTITY_TYPE_WORKSPACE, type StoreEntityWorkspace } from './workspace-types';
+import { DatabaseError, ForbiddenAccess, FunctionalError } from '../../config/errors';
+import type { AuthContext, AuthUser } from '../../types/user';
+import type {
+  EditContext,
+  EditInput,
+  InputMaybe,
+  MemberAccessInput,
+  QueryWorkspacesArgs,
+  WorkspaceAddInput,
+  WorkspaceDuplicateInput,
+  WorkspaceObjectsArgs,
+} from '../../generated/graphql';
+import { getUserAccessRight, isUserHasCapability, MEMBER_ACCESS_RIGHT_ADMIN, SYSTEM_USER } from '../../utils/access';
+import { publishUserAction } from '../../listener/UserActionListener';
+import { editAuthorizedMembers } from '../../utils/authorizedMembers';
+import { elFindByIds, elRawDeleteByQuery } from '../../database/engine';
+import type { BasicConnection, BasicStoreBase, BasicStoreEntity } from '../../types/store';
+import { buildPagination, isEmptyField, READ_DATA_INDICES_WITHOUT_INTERNAL, READ_INDEX_INTERNAL_OBJECTS } from '../../database/utils';
+import { addFilter } from '../../utils/filtering/filtering-utils';
+import { getEntitiesListFromCache } from '../../database/cache';
+import { filterUnwantedEntitiesOut } from '../../domain/container';
+import { ENTITY_TYPE_PUBLIC_DASHBOARD, type PublicDashboardCached } from '../publicDashboard/publicDashboard-types';
+import { createInternalObject, editInternalObject } from '../../domain/internalObject';
+import { withWorkspaceManifestLock } from './workspace-variables-domain';
+import { preserveServerOwnedManifestKeys, stripServerOwnedManifestKeys, validateManifestVariables } from './workspace-variables-utils';
+import { checkManifestFilters } from '../dashboard/dashboard-utils';
+
+export const PLATFORM_DASHBOARD = 'cf093b57-713f-404b-a210-a1c5c8cb3791';
+
+// The manifest and the graph layout of an investigation (base64) can be huge:
+// they are kept out of the activity logs, whose input is indexed as a flattened object with a size limit per value.
+const AUDIT_SANITIZED_KEYS = ['manifest', 'graph_data'];
+
+export const sanitizeElementForPublishAction = (element: BasicStoreEntityWorkspace) => {
+  return { ...element, manifest: undefined, graph_data: undefined };
+};
+
+export const sanitizeWorkspaceAuditInput = (inputs: EditInput[]) => {
+  return inputs.map((entry) => (AUDIT_SANITIZED_KEYS.includes(entry.key) ? { ...entry, value: ['[sanitized]'] } : entry));
+};
+
+export const findById = (
+  context: AuthContext,
+  user: AuthUser,
+  workspaceId: string,
+) => {
+  if (workspaceId === PLATFORM_DASHBOARD) {
+    return {
+      id: PLATFORM_DASHBOARD,
+    } as BasicStoreEntityWorkspace;
+  }
+  return storeLoadById<BasicStoreEntityWorkspace>(
+    context,
+    user,
+    workspaceId,
+    ENTITY_TYPE_WORKSPACE,
+  );
+};
+
+/**
+ * Load a workspace as the user, only when it is an investigation.
+ * A missing or unreadable workspace, or one of another type, is reported as not found.
+ */
+export const findInvestigationById = async (
+  context: AuthContext,
+  user: AuthUser,
+  investigationId: string,
+) => {
+  const investigation = await storeLoadById<BasicStoreEntityWorkspace>(context, user, investigationId, ENTITY_TYPE_WORKSPACE);
+  if (!investigation || investigation.type !== 'investigation') {
+    throw FunctionalError('Investigation not found', { investigationId });
+  }
+  return investigation;
+};
+
+export const findAllWorkspaces = (context: AuthContext, user: AuthUser, args: QueryWorkspacesArgs) => {
+  return fullEntitiesList(context, user, [ENTITY_TYPE_WORKSPACE], args);
+};
+
+export const findWorkspacePaginated = (context: AuthContext, user: AuthUser, args: QueryWorkspacesArgs) => {
+  return pageEntitiesConnection<BasicStoreEntityWorkspace>(context, user, [ENTITY_TYPE_WORKSPACE], args);
+};
+
+export const workspaceEditAuthorizedMembers = async (
+  context: AuthContext,
+  user: AuthUser,
+  workspaceId: string,
+  input: MemberAccessInput[],
+) => {
+  const args = {
+    entityId: workspaceId,
+    input,
+    requiredCapabilities: ['EXPLORE_EXUPDATE_EXDELETE'],
+    entityType: ENTITY_TYPE_WORKSPACE,
+    busTopicKey: ENTITY_TYPE_WORKSPACE,
+  };
+  // @ts-expect-error TODO improve busTopicKey types to avoid this
+  return editAuthorizedMembers(context, user, args);
+};
+
+export const getCurrentUserAccessRight = async (
+  user: AuthUser,
+  workspace: BasicStoreEntityWorkspace,
+) => {
+  return getUserAccessRight(user, workspace);
+};
+
+export const getOwnerId = (workspace: BasicStoreEntityWorkspace) => {
+  if (Array.isArray(workspace.creator_id)) {
+    return workspace.creator_id.length > 0
+      ? workspace.creator_id[0]
+      : undefined;
+  }
+  return workspace.creator_id;
+};
+
+export const objects = async (
+  context: AuthContext,
+  user: AuthUser,
+  { investigated_entities_ids }: BasicStoreEntityWorkspace,
+  args: WorkspaceObjectsArgs,
+) => {
+  if (isEmptyField(investigated_entities_ids)) {
+    return buildPagination<BasicStoreBase>(1, null, [], 0);
+  }
+  const filters = addFilter(args.filters, 'internal_id', investigated_entities_ids);
+  const finalArgs = { ...args, filters };
+  const finalTypes = args.types?.filter((t) => t) as string[] | undefined;
+  if (args.all) {
+    return fullEntitiesOrRelationsConnection(context, user, finalTypes, finalArgs);
+  }
+  return await pageEntitiesOrRelationsConnection(context, user, finalTypes, finalArgs) as BasicConnection<BasicStoreBase>;
+};
+
+const checkInvestigatedEntitiesInputs = async (
+  context: AuthContext,
+  user: AuthUser,
+  inputs: EditInput[],
+): Promise<void> => {
+  const addedOrReplacedInvestigatedEntitiesIds = inputs
+    .filter(
+      ({ key, operation }) => key === 'investigated_entities_ids'
+        && (operation === 'add' || operation === 'replace'),
+    )
+    .flatMap(({ value }) => value) as string[];
+  const opts = { indices: READ_DATA_INDICES_WITHOUT_INTERNAL };
+  const entities = (await elFindByIds(
+    context,
+    user,
+    addedOrReplacedInvestigatedEntitiesIds,
+    opts,
+  )) as Array<BasicStoreEntity>;
+  const missingEntitiesIds = R.difference(
+    addedOrReplacedInvestigatedEntitiesIds,
+    entities.map((entity) => entity.id),
+  );
+  if (missingEntitiesIds.length > 0) {
+    throw FunctionalError('Invalid ids specified', { ids: missingEntitiesIds });
+  }
+};
+
+export const initializeAuthorizedMembers = (
+  authorizedMembers: InputMaybe<MemberAccessInput[]> | undefined,
+  user: AuthUser,
+) => {
+  const initializedAuthorizedMembers = authorizedMembers ?? [];
+  if (!authorizedMembers?.some((e) => e.id === user.id)) {
+    // add creator to authorized_members on creation
+    initializedAuthorizedMembers.push({
+      id: user.id,
+      access_right: MEMBER_ACCESS_RIGHT_ADMIN,
+    });
+  }
+  return initializedAuthorizedMembers;
+};
+
+export const addWorkspace = async (
+  context: AuthContext,
+  user: AuthUser,
+  input: WorkspaceAddInput,
+) => {
+  // check capabilities according to workspace type
+  let hasCapa;
+  if (input.type === 'investigation') {
+    hasCapa = isUserHasCapability(user, 'INVESTIGATION_INUPDATE');
+  } else if (input.type === 'dashboard') {
+    hasCapa = isUserHasCapability(user, 'EXPLORE_EXUPDATE');
+  }
+  if (!hasCapa) {
+    throw ForbiddenAccess();
+  }
+  // internal callers may carry a manifest: same check as edit, duplicate and import
+  checkManifestFilters(user, (input as { manifest?: string }).manifest);
+  // construct final creation input
+  const authorizedMembers = initializeAuthorizedMembers(
+    input.authorized_members,
+    user,
+  );
+  const workspaceToCreate = { ...input, restricted_members: authorizedMembers };
+  return createInternalObject<StoreEntityWorkspace>(context, user, workspaceToCreate, ENTITY_TYPE_WORKSPACE);
+};
+
+export const workspaceDelete = async (
+  context: AuthContext,
+  user: AuthUser,
+  workspaceId: string,
+) => {
+  const deleted = await deleteElementById<StoreEntityWorkspace>(
+    context,
+    user,
+    workspaceId,
+    ENTITY_TYPE_WORKSPACE,
+  );
+
+  // region cascade delete associated public dashboards
+  const publicDashboards = await getEntitiesListFromCache<PublicDashboardCached>(
+    context,
+    SYSTEM_USER,
+    ENTITY_TYPE_PUBLIC_DASHBOARD,
+  );
+  const publicDashboardsToDelete = publicDashboards
+    .filter((dashboard) => dashboard.dashboard_id === workspaceId)
+    .map((dashboard) => dashboard.id);
+  if (publicDashboardsToDelete.length > 0) {
+    await elRawDeleteByQuery({
+      index: READ_INDEX_INTERNAL_OBJECTS,
+      refresh: true,
+      body: {
+        query: {
+          bool: {
+            must: [
+              { term: { 'entity_type.keyword': { value: 'PublicDashboard' } } },
+              { terms: { 'internal_id.keyword': publicDashboardsToDelete } },
+            ],
+          },
+        },
+      },
+    }).catch((err: Error) => {
+      throw DatabaseError(
+        '[DELETE] Error deleting public dashboard for workspace ',
+        { cause: err, workspace_id: workspaceId },
+      );
+    });
+  }
+  // endregion
+
+  await publishUserAction({
+    user,
+    event_type: 'mutation',
+    event_scope: 'delete',
+    event_access: 'administration',
+    message: `deletes ${deleted.type} workspace \`${deleted.name}\``,
+    context_data: {
+      id: workspaceId,
+      entity_type: ENTITY_TYPE_WORKSPACE,
+      input: sanitizeElementForPublishAction(deleted),
+    },
+  });
+  return workspaceId;
+};
+
+export const workspaceEditField = async (
+  context: AuthContext,
+  user: AuthUser,
+  workspaceId: string,
+  inputs: EditInput[],
+) => {
+  await checkInvestigatedEntitiesInputs(context, user, inputs);
+  inputs.filter((input) => input.key === 'manifest').forEach((input) => input.value?.forEach((value) => checkManifestFilters(user, value)));
+  const opts = { auditLogContextSanitizer: sanitizeWorkspaceAuditInput };
+  if (!inputs.some((input) => input.key === 'manifest')) {
+    return editInternalObject<StoreEntityWorkspace>(context, user, workspaceId, ENTITY_TYPE_WORKSPACE, inputs, opts);
+  }
+  // Same lock as the variables mutations: the stored server-owned keys are read and written atomically.
+  return withWorkspaceManifestLock(workspaceId, async () => {
+    const workspace = await findById(context, user, workspaceId);
+    const safeInputs = preserveServerOwnedManifestKeys(inputs, workspace?.manifest);
+    return editInternalObject<StoreEntityWorkspace>(context, user, workspaceId, ENTITY_TYPE_WORKSPACE, safeInputs, opts);
+  });
+};
+
+export const workspaceCleanContext = async (
+  context: AuthContext,
+  user: AuthUser,
+  workspaceId: string,
+) => {
+  await delEditContext(user, workspaceId);
+  return storeLoadById(context, user, workspaceId, ENTITY_TYPE_WORKSPACE).then(
+    (userToReturn) => {
+      return notify(
+        BUS_TOPICS[ENTITY_TYPE_WORKSPACE].EDIT_TOPIC,
+        userToReturn,
+        user,
+      );
+    },
+  );
+};
+
+export const workspaceEditContext = async (
+  context: AuthContext,
+  user: AuthUser,
+  workspaceId: string,
+  input: EditContext,
+) => {
+  await setEditContext(user, workspaceId, input);
+  return storeLoadById(context, user, workspaceId, ENTITY_TYPE_WORKSPACE).then(
+    (workspaceToReturn) => notify(
+      BUS_TOPICS[ENTITY_TYPE_WORKSPACE].EDIT_TOPIC,
+      workspaceToReturn,
+      user,
+    ),
+  );
+};
+
+// TODO: Refactor dashboard duplication to load and validate the source by ID, as investigationDuplicate does.
+// Preserve the legacy metadata input until a separate change addresses API compatibility.
+export const duplicateWorkspace = async (context: AuthContext, user: AuthUser, input: WorkspaceDuplicateInput) => {
+  checkManifestFilters(user, input.manifest);
+  const authorizedMembers = initializeAuthorizedMembers([], user);
+  // The manifest comes from the client: its dashboard variables go through the same validation as the typed API.
+  // Only a dashboard holds variables: duplicated into another kind of workspace, they are dropped.
+  const manifest = input.type === 'dashboard' ? validateManifestVariables(input.manifest) : stripServerOwnedManifestKeys(input.manifest);
+  const workspaceToCreate = { ...input, manifest, restricted_members: authorizedMembers };
+  const created = await createEntity(context, user, workspaceToCreate, ENTITY_TYPE_WORKSPACE);
+  const sanitizeElement = { ...input, manifest: undefined };
+  await publishUserAction({
+    user,
+    event_type: 'mutation',
+    event_scope: 'create',
+    event_access: 'extended',
+    message: `creates ${created.type} workspace \`${created.name}\` from custom-named duplication`,
+    context_data: { id: created.id, entity_type: ENTITY_TYPE_WORKSPACE, input: sanitizeElement },
+  });
+  return notify(BUS_TOPICS[ENTITY_TYPE_WORKSPACE].ADDED_TOPIC, created, user);
+};
+
+export const investigationDuplicate = async (
+  context: AuthContext,
+  user: AuthUser,
+  input: { id: string; name: string },
+) => {
+  const source = await findById(context, user, input.id);
+  if (!source || source.type !== 'investigation') {
+    throw ForbiddenAccess();
+  }
+  if (!isUserHasCapability(user, 'INVESTIGATION_INUPDATE')) {
+    throw ForbiddenAccess();
+  }
+  const investigatedEntitiesIds = await filterUnwantedEntitiesOut({
+    context,
+    user,
+    ids: source.investigated_entities_ids ?? [],
+  });
+  const authorizedMembers = initializeAuthorizedMembers([], user);
+  // Intentionally omit graph_data to avoid copying stale or inaccessible graph references.
+  const workspaceToCreate = {
+    type: 'investigation',
+    name: input.name,
+    manifest: source.manifest,
+    tags: source.tags,
+    description: source.description,
+    investigated_entities_ids: investigatedEntitiesIds,
+    restricted_members: authorizedMembers,
+  };
+  const created = await createEntity(context, user, workspaceToCreate, ENTITY_TYPE_WORKSPACE);
+  const sanitizeElement = { ...workspaceToCreate, manifest: undefined };
+  await publishUserAction({
+    user,
+    event_type: 'mutation',
+    event_scope: 'create',
+    event_access: 'extended',
+    message: `creates ${created.type} workspace \`${created.name}\` from custom-named duplication`,
+    context_data: { id: created.id, entity_type: ENTITY_TYPE_WORKSPACE, input: sanitizeElement },
+  });
+  return notify(BUS_TOPICS[ENTITY_TYPE_WORKSPACE].ADDED_TOPIC, created, user);
+};
+
+export const isDashboardShared = async (context: AuthContext, workspace: BasicStoreEntityWorkspace) => {
+  if (workspace.type !== 'dashboard') return false;
+  const publicDashboards = await getEntitiesListFromCache<PublicDashboardCached>(
+    context,
+    SYSTEM_USER,
+    ENTITY_TYPE_PUBLIC_DASHBOARD,
+  );
+  return publicDashboards.some((publicDashboard) => (
+    publicDashboard.dashboard_id === workspace.id && publicDashboard.enabled
+  ));
+};

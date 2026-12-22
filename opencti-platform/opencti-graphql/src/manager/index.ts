@@ -1,0 +1,17 @@
+import './connectorManager';
+import './dataSanityManager';
+import './exclusionListCacheBuildManager';
+import './exclusionListCacheSyncManager';
+import './garbageCollectionManager';
+import './hubRegistrationManager';
+import './indicatorDecayManager';
+import './ingestionHealthManager';
+import './pirManager';
+import './platformUsageMetricsManager';
+import './retentionManager';
+import './syncInflightCleanupManager';
+import './telemetryManager';
+import './workflowStatusCleanupManager';
+import './xtmOneRegistrationManager';
+import '../modules/catalog/catalog-manager';
+import '../modules/session/session-presence-manager';
